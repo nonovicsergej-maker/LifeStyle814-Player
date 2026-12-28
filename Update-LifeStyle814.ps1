@@ -13,17 +13,73 @@ $entryPoint = 'LifeStyle814.exe'
 $requiredFiles = @($entryPoint, 'UnityPlayer.dll', 'LifeStyle814_Data\globalgamemanagers')
 $ownerMarker = "LifeStyle814 PlayerDelivery $repositoryId"
 
-function Invoke-Gh {
-    param(
-        [string[]] $GhArguments,
-        [string] $FailureMessage = 'Не удалось связаться с GitHub. Проверьте сеть и вход через gh auth login --hostname github.com --web.'
-    )
+function Get-RepositoryInfo {
+    param([string] $Suffix = '')
 
-    $output = & $gh @GhArguments
-    if ($LASTEXITCODE -ne 0) {
-        throw $FailureMessage
+    $response = $http.GetAsync("https://api.github.com/repos/$repository$Suffix").GetAwaiter().GetResult()
+    try {
+        if ([int]$response.StatusCode -in @(403, 429)) {
+            throw 'GitHub временно ограничил запросы. Повторите позже или скачайте архив игры через браузер.'
+        }
+        if ([int]$response.StatusCode -ne 200) {
+            throw "Не удалось получить сведения об игре от GitHub (HTTP $([int]$response.StatusCode))."
+        }
+        $json = $response.Content.ReadAsStringAsync().GetAwaiter().GetResult()
+        return ($json | ConvertFrom-Json)
+    } finally {
+        $response.Dispose()
     }
-    $output
+}
+
+# Use a tag-specific URL so an update published during a download cannot mix versions.
+function Receive-GameFile {
+    param([string] $Tag, [string] $Name, [long] $Size, [string] $Path)
+
+    $uri = [Uri]"https://github.com/$repository/releases/download/$Tag/$Name"
+    for ($i = 0; $i -lt 4; $i++) {
+        $response = $http.GetAsync($uri, [Net.Http.HttpCompletionOption]::ResponseHeadersRead).GetAwaiter().GetResult()
+        try {
+            $code = [int]$response.StatusCode
+            if ($code -in @(301,302,303,307,308)) {
+                $uri = $response.Headers.Location
+                if (!$uri -or !$uri.IsAbsoluteUri -or $uri.Scheme -cne 'https' -or
+                    !$uri.IsDefaultPort -or $uri.UserInfo -or
+                    $uri.Host -notin @('github.com','release-assets.githubusercontent.com','objects.githubusercontent.com')) {
+                    throw 'Неожиданное перенаправление при скачивании. Повторите позже.'
+                }
+                continue
+            }
+            if ($code -ne 200) { throw "GitHub не отдал файл $Name (HTTP $code)." }
+            $length = $response.Content.Headers.ContentLength
+            if ($null -ne $length -and $length -ne $Size) { throw "Неожиданный размер файла $Name." }
+            $source = $response.Content.ReadAsStreamAsync().GetAwaiter().GetResult()
+            try {
+                if ($source.CanTimeout) { $source.ReadTimeout = 120000 }
+                $file = [IO.File]::Open($Path, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
+                try {
+                    $buffer = New-Object byte[] (256 * 1024)
+                    $nextUpdate = 5
+                    while (($count = $source.Read($buffer,0,$buffer.Length)) -gt 0) {
+                        if ($file.Position + $count -gt $Size) { throw "Размер файла $Name превышен." }
+                        $file.Write($buffer,0,$count)
+                        if ($Name -eq $archiveName -and $file.Position * 100 -ge $Size * $nextUpdate) {
+                            Write-Host "Загружено $nextUpdate %"
+                            $nextUpdate += 5
+                        }
+                    }
+                    if ($file.Position -ne $Size) { throw 'Загрузка прервалась. Проверьте сеть и повторите запуск.' }
+                } finally {
+                    $file.Dispose()
+                }
+            } finally {
+                $source.Dispose()
+            }
+            return
+        } finally {
+            $response.Dispose()
+        }
+    }
+    throw 'Слишком много перенаправлений при скачивании игры.'
 }
 
 function Assert-PlainPath {
@@ -180,27 +236,36 @@ function Get-ReleaseAsset {
 function Save-ReleaseAsset {
     param([string] $Tag, $Asset, [string] $Path)
 
-    $null = Invoke-Gh @('release', 'download', $Tag, '--repo', "github.com/$repository", '--pattern', $Asset.name, '--output', $Path)
+    if ($Asset.name -cnotin @($manifestName,$archiveName) -or $Asset.size -le 0 -or
+        $Asset.size -gt 2147483648 -or ($Asset.name -ceq $manifestName -and $Asset.size -gt 65536)) {
+        throw 'Неожиданное имя или размер файла в релизе.'
+    }
+    Receive-GameFile $Tag $Asset.name $Asset.size $Path
     if ((Get-Item -LiteralPath $Path).Length -ne $Asset.size -or
         (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash -ne $Asset.digest.Substring(7)) {
         throw "Проверка SHA256 или размера файла $($Asset.name) не прошла."
     }
 }
 
+$http = $null
 try {
-    $ghCommand = Get-Command gh.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
-    if (-not $ghCommand) {
-        throw 'Установите GitHub CLI командой winget install --id GitHub.cli --exact. Затем откройте новый терминал и войдите через gh auth login --hostname github.com --web.'
+    Add-Type -AssemblyName System.Net.Http
+    [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+    $handler = [Net.Http.HttpClientHandler]::new()
+    $handler.UseCookies = $false
+    $handler.UseDefaultCredentials = $false
+    $handler.AllowAutoRedirect = $false
+    $http = [Net.Http.HttpClient]::new($handler)
+    $http.DefaultRequestHeaders.UserAgent.ParseAdd('LifeStyle814-Player/2.0')
+    $http.Timeout = [TimeSpan]::FromSeconds(90)
+    $http.MaxResponseContentBufferSize = 2097152
+    Write-Host 'Проверяю версию LifeStyle814...'
+    $repo = Get-RepositoryInfo
+    if ($repo.id -ne $repositoryId -or $repo.full_name -cne $repository -or $repo.private -ne $false -or
+        $repo.visibility -cne 'public' -or $repo.archived -or $repo.disabled) {
+        throw 'Открытый репозиторий игры не совпадает с настройками обновлятора.'
     }
-    $gh = $ghCommand.Source
-
-    $env:GH_PROMPT_DISABLED = '1'
-    $repo = Invoke-Gh @('api', '--hostname', 'github.com', "repos/$repository") | ConvertFrom-Json
-    if ($repo.id -ne $repositoryId -or $repo.private -ne $true) {
-        throw 'Репозиторий игры не совпадает с настройками обновлятора или перестал быть частным.'
-    }
-    $release = Invoke-Gh @('api', '--hostname', 'github.com', "repos/$repository/releases/latest") `
-        -FailureMessage 'Не удалось получить последнюю стабильную сборку. Проверьте раздел Releases в репозитории игры и повторите запуск.' | ConvertFrom-Json
+    $release = Get-RepositoryInfo '/releases/latest'
     if ($release.draft -or $release.prerelease -or $release.tag_name -cnotmatch '^player-[0-9]{8}-[0-9]{4}\z') {
         throw 'Последний релиз не соответствует формату стабильных сборок LifeStyle814.'
     }
@@ -323,4 +388,6 @@ try {
 } catch {
     Write-Host $_.Exception.Message -ForegroundColor Red
     exit 1
+} finally {
+    if ($null -ne $http) { $http.Dispose() }
 }
